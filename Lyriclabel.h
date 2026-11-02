@@ -90,6 +90,8 @@ public:
     void setLyricLine(const Lyric_Line& L)
     {
         Line=L;
+        Block=nullptr;
+        visibleLyric=0;
         yrcsetText(L);
         update();
     }
@@ -203,10 +205,10 @@ protected:
                     QColor color;
                     if(setshake)
                     {
-                        floatY=Amplitude*std::sin(round+Ylitter[k]);
-                        floatX=Amplitude*std::sin(round+Xlitter[k]);
+                        floatY=Amplitude*std::sin(round+Ylitter[k-1]);
+                        floatX=Amplitude*std::sin(round+Xlitter[k-1]);
                     }
-                    if(visibleLyric>0 &&positionMS-Line.wordstartMS[i]+FadeTime<0)
+                    if(positionMS-Line.wordstartMS[i]+FadeTime<0)
                     {
                         flag=1;
                         break;

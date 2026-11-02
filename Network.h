@@ -11,8 +11,22 @@
 #include<QJsonValue>
 #include<QJsonArray>
 #include<QNetworkProxy>
+#include<QTimer>
 #include "AES.h"
 #endif // NETWORK_H
+//网易云搜索接口的风控：请求若既不带User-Agent也不带Referer，
+//服务端会把result换成一段加密字符串(而非JSON对象)，解析时必然报"result根节点非对象"。
+//这里统一伪装成浏览器请求。
+inline QNetworkRequest MakeCloudRequest(const QUrl& url)
+{
+    QNetworkRequest request(url);
+    request.setRawHeader("User-Agent","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    request.setRawHeader("Referer","https://music.163.com/");
+    request.setRawHeader("Origin","https://music.163.com");
+    request.setRawHeader("Cookie","os=pc; appver=2.9.7");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::NoLessSafeRedirectPolicy);
+    return request;
+}
 struct songsStructinfo
 {
     qint64 SID,albumID,Duration;
@@ -23,6 +37,28 @@ class NetWorkQ:public QObject
     Q_OBJECT;
 private:
     QLabel* Debuglabel=nullptr;
+    QLabel* Statuslabel=nullptr;//主界面状态栏，仅在报错时短暂显示，不会被渲染定时器刷掉
+    int searchRetry=0;//搜索接口风控重试计数
+    void ShowMsg(const QString& msg,bool autoHide=false)//调试标签立即显示，状态栏按需短暂显示
+    {
+        if(Debuglabel)Debuglabel->setText(msg);
+        if(!Statuslabel)return;
+        Statuslabel->setText(msg);
+        Statuslabel->show();
+        QTimer::singleShot(autoHide?4000:8000,this,[this,msg](){
+            if(Statuslabel&&Statuslabel->text()==msg)//没有被新消息覆盖才回落
+            {
+                Statuslabel->setText("");
+                Statuslabel->hide();
+            }
+        });
+    }
+    void ClearMsg()//成功路径清掉上一轮的告警，不留任何常驻提示词
+    {
+        if(!Statuslabel)return;
+        Statuslabel->setText("");
+        Statuslabel->hide();
+    }
 public:
     QNetworkAccessManager* NetworkRequset=nullptr;
     std::vector<songsStructinfo>songsInfo;//动态数组歌词信息
@@ -45,7 +81,16 @@ public:
     {
         Debuglabel=L;
     }
-    void CloudMusic_Normal(QString& SmtcSongsname,QString& SmtcArtist,qint64& Time)//歌曲id查询，调用cloudmusic_lyric_requeset
+    void setStatusLabel(QLabel* &L)
+    {
+        Statuslabel=L;
+    }
+    void CloudMusic_Normal(const QString& SmtcSongsname,const QString& SmtcArtist,qint64 Time)//歌曲id查询，调用cloudmusic_lyric_requeset
+    {
+        searchRetry=0;//新一轮搜索，重置风控重试计数
+        SearchSong(SmtcSongsname,SmtcArtist,Time);
+    }
+    void SearchSong(const QString& SmtcSongsname,const QString& SmtcArtist,qint64 Time)//实际的搜索请求（重试时复用本函数）
     {
         QUrl url("https://music.163.com/api/search/get/web");//查询歌曲初始URL
         QUrlQuery query;//查询参数请求头拼接
@@ -54,16 +99,15 @@ public:
         query.addQueryItem("limit","10");
         query.addQueryItem("offset","0");
         url.setQuery(query);
-        QNetworkRequest Request(url);
+        QNetworkRequest Request=MakeCloudRequest(url);//带浏览器请求头，避免被风控
         qDebug()<<url.toString();
-        NetworkRequset->setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
         QNetworkReply* reply=NetworkRequset->get(Request);//先拿到 reply，再连接信号
         QObject::connect(reply,&QNetworkReply::finished,NetworkRequset,
-        [reply,this,Time](){
+        [reply,this,Time,SmtcSongsname,SmtcArtist](){
         songsInfo.clear();
         if(reply->error()!=QNetworkReply::NoError)//联网检查
         {
-            Debuglabel->setText("网络错误");
+            ShowMsg("网络错误");
             emit(SIDgetfail(reply->errorString()));
             reply->deleteLater();
             return;
@@ -74,31 +118,51 @@ public:
         auto document=QJsonDocument::fromJson(Bytes,&Error);//Json转换
         if(Error.error!=QJsonParseError::NoError)//解析json错误
         {
-            Debuglabel->setText("网络返回json文件解析失败");
+            ShowMsg("网络返回json文件解析失败");
             return;
         }
         if(!document.isObject())
         {
-            Debuglabel->setText("网络返回对象错误");
+            ShowMsg("网络返回对象错误");
             return;
         }
         QJsonObject Object=document.object();
         QJsonValue Result=Object.value("result");//扒result
         if(!Result.isObject())
         {
-            Debuglabel->setText("result根节点非对象");
+            //result不是对象分两种情况：字符串=被风控加密(附带abroad/trp)，缺失=接口结构变化
+            if(Result.isString())//命中网易云风控：result被替换成加密串
+            {
+                qDebug().noquote()<<"搜索返回非对象:"<<Bytes.left(200);
+                if(searchRetry<2)//风控具有时效性，退避后重试
+                {
+                    ++searchRetry;
+                    ShowMsg(QString("搜索接口受限，正在重试(%1/2)").arg(searchRetry),true);//瞬时提示，4秒后自动消失
+                    int delay=searchRetry==1?2000:5000;
+                    QTimer::singleShot(delay,this,[this,SmtcSongsname,SmtcArtist,Time](){
+                        SearchSong(SmtcSongsname,SmtcArtist,Time);
+                    });
+                    return;
+                }
+                ShowMsg(QString("搜索接口被风控(code=%1 abroad=%2)：请关闭代理或改用国内节点")
+                                    .arg(Object.value("code").toInt())
+                                    .arg(Object.value("abroad").toBool()));
+                return;
+            }
+            ShowMsg(QString("搜索接口返回结构异常(code=%1)：网易云接口可能已变更").arg(Object.value("code").toInt()));
             return;
         }
+        searchRetry=0;
         QJsonValue songs=Result.toObject().value("songs");//扒songs
         if(!songs.isArray())
         {
-            Debuglabel->setText("songs根节点非数组");
+            ShowMsg("songs根节点非数组");
             return;
         }
         auto songsarray=songs.toArray();
         if(songsarray.isEmpty())
         {
-            Debuglabel->setText("候选列表为空");
+            ShowMsg("候选列表为空");
             return;
         }
         for(const auto& songsNOW:songsarray)
@@ -135,6 +199,8 @@ public:
             if(std::abs(SongsNow.Duration-Time)<1500)break;
             ++target;
         }
+        if(static_cast<std::size_t>(target)>=songsInfo.size())target=0;//无时长匹配时兜底取首条
+        ClearMsg();//搜索成功，抹掉上一轮可能残留的风控告警
         emit(SIDReady(songsInfo[target].SID));
         });
     }
@@ -144,14 +210,14 @@ public:
         QUrlQuery song_Query;
         song_Query.addQueryItem("id",QString::number(SID));
         song_url.setQuery(song_Query);
-        QNetworkRequest songsRequset(song_url);
+        QNetworkRequest songsRequset=MakeCloudRequest(song_url);
         QNetworkReply* song_reply=NetworkRequset->get(songsRequset);
         qDebug()<<song_url.toString();
         QObject::connect(song_reply,&QNetworkReply::finished,NetworkRequset,//歌词获取
         [song_reply,this](){
         if(song_reply->error()!=QNetworkReply::NoError)//联网检查
         {
-            Debuglabel->setText("songs根节点非数组");
+            ShowMsg("songs根节点非数组");
             qDebug()<<"歌词获取时网络错误"<<song_reply->errorString();
             emit(CloudAPI_Lyric_Fail(song_reply->errorString()));
             return;
@@ -163,16 +229,17 @@ public:
         QJsonDocument document=QJsonDocument::fromJson(Bytes,&Error);//Json转换
         if(Error.error!=QJsonParseError::NoError)//解析json错误
         {
-            Debuglabel->setText("歌词网络返回json文件解析失败"+song_reply->errorString());
+            ShowMsg("歌词网络返回json文件解析失败"+song_reply->errorString());
             emit(CloudAPI_Lyric_Fail(song_reply->errorString()));
             return;
         }
         if(!document.isObject())
         {
-            Debuglabel->setText("歌词网络返回对象错误"+song_reply->errorString());
+            ShowMsg("歌词网络返回对象错误"+song_reply->errorString());
             emit(CloudAPI_Lyric_Fail(song_reply->errorString()));
             return;
         }
+        ClearMsg();//歌词加载完成，清掉状态栏残留告警
         emit(CloudAPI_Lyric_Ready(document.object()));
         });
     }
@@ -206,18 +273,15 @@ public:
             return;
         }
         QUrl url("https://interface3.music.163.com/eapi/song/lyric/v1");
-        QNetworkRequest request(url);//Header设置
+        QNetworkRequest request=MakeCloudRequest(url);//Header设置
         request.setHeader(QNetworkRequest::ContentTypeHeader, "application/x-www-form-urlencoded");
-        request.setRawHeader("Origin","https://music.163.com");
-        request.setRawHeader("Referer","https://music.163.com/");
-        request.setRawHeader("User-Agent","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
         QByteArray postBody="params="+QByteArray::fromStdString(encryptedHex);//URL请求发送
         QNetworkReply* reply=NetworkRequset->post(request, postBody);
         QObject::connect(reply,&QNetworkReply::finished,NetworkRequset,//歌词获取
         [reply,this](){
         if(reply->error()!=QNetworkReply::NoError)//联网检查
         {
-            Debuglabel->setText("歌词获取时网络错误"+reply->errorString());
+            ShowMsg("歌词获取时网络错误"+reply->errorString());
             emit(CloudAPI_YRCLyric_Fail(reply->errorString()));
             return;
         }
@@ -228,16 +292,17 @@ public:
         QJsonDocument document=QJsonDocument::fromJson(Bytes,&Error);//Json转换
         if(Error.error!=QJsonParseError::NoError)//解析json错误
         {
-            Debuglabel->setText("歌词网络返回json文件解析失败"+reply->errorString());
+            ShowMsg("歌词网络返回json文件解析失败"+reply->errorString());
             emit(CloudAPI_YRCLyric_Fail(reply->errorString()));
             return;
         }
         if(!document.isObject())
         {
-            Debuglabel->setText("歌词网络返回对象错误"+reply->errorString());
+            ShowMsg("歌词网络返回对象错误"+reply->errorString());
             emit(CloudAPI_YRCLyric_Fail(reply->errorString()));
             return;
         }
+        ClearMsg();//歌词加载完成，清掉状态栏残留告警
         emit(CloudAPI_Lyric_Ready(document.object()));
     });
     }

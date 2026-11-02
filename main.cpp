@@ -18,6 +18,9 @@ QRegularExpression Pattern_non_000ms(
 QRegularExpression Pattern_linefirst(
     R"(^\[(\d+),(\d+)\](.*)$)"
     );
+QRegularExpression Pattern_LRC_repeat(
+    R"(\[(\d{1,3}):([0-5]\d)(?:\.(\d{1,3}))?\])"
+    );
 QRegularExpression Pattern_everyword(
     R"(\((\d+),(\d+),(\d+)\)([^\(]*))"
     );
@@ -364,47 +367,88 @@ int main(int argc, char* argv[])
             }
             else
             {
-                auto match=Pattern_non_00ms.match(Line);
-                if(match.hasMatch())
+                std::vector<qint64> RepeatTimes;
+                QString RepeatContext;
+                int cursor=0;
+                int fracLen=0;
+                while(true)
                 {
-                    Lyric_Line Lyric_Now;
-                    Lyric_Now.Time=60000LL*match.captured(1).toInt()+1000LL*match.captured(2).toInt()+match.captured(3).toInt()*10LL;
-                    Lyric_Now.Context=match.captured(4);
-                    if(!Lyric_Now.Context.isEmpty())Temp_Lyric.push_back(Lyric_Now);
-                    type=2;
+                    auto rm=Pattern_LRC_repeat.match(Line,cursor);
+                    if(!rm.hasMatch())break;
+                    if(rm.capturedStart(0)!=cursor)break;//时间戳必须紧邻连续出现
+                    qint64 mm=rm.captured(1).toLongLong();
+                    qint64 ss=rm.captured(2).toLongLong();
+                    QString frac=rm.captured(3);
+                    qint64 ms=0;
+                    if(!frac.isEmpty())
+                    {
+                        if(frac.size()==1)ms=frac.toLongLong()*100;
+                        else if(frac.size()==2)ms=frac.toLongLong()*10;
+                        else ms=frac.toLongLong();
+                    }
+                    if(fracLen==0)fracLen=frac.size();
+                    RepeatTimes.push_back(60000LL*mm+1000LL*ss+ms);
+                    cursor=rm.capturedEnd(0);
+                }
+                if(RepeatTimes.size()>=2)
+                {
+                    RepeatContext=Line.mid(cursor);
+                    for(qint64 t:RepeatTimes)
+                    {
+                        Lyric_Line Lyric_Now;
+                        Lyric_Now.Time=t;
+                        Lyric_Now.Context=RepeatContext;
+                        if(!Lyric_Now.Context.isEmpty())Temp_Lyric.push_back(Lyric_Now);
+                    }
+                    if(fracLen==0)type=4;
+                    else if(fracLen==1)type=3;
+                    else if(fracLen==2)type=2;
+                    else type=3;
                 }
                 else
                 {
-                    auto match=Pattern_non_000ms.match(Line);
+                    auto match=Pattern_non_00ms.match(Line);
                     if(match.hasMatch())
                     {
                         Lyric_Line Lyric_Now;
-                        Lyric_Now.Time=60000LL*match.captured(1).toInt()+1000LL*match.captured(2).toInt()+match.captured(3).toInt()*1LL;
+                        Lyric_Now.Time=60000LL*match.captured(1).toInt()+1000LL*match.captured(2).toInt()+match.captured(3).toInt()*10LL;
                         Lyric_Now.Context=match.captured(4);
                         if(!Lyric_Now.Context.isEmpty())Temp_Lyric.push_back(Lyric_Now);
-                        type=3;
+                        type=2;
                     }
                     else
                     {
-                        auto match=Pattern_nonms.match(Line);
+                        auto match=Pattern_non_000ms.match(Line);
                         if(match.hasMatch())
                         {
                             Lyric_Line Lyric_Now;
-                            Lyric_Now.Time=60000LL*match.captured(1).toInt()+1000LL*match.captured(2).toInt();
-                            Lyric_Now.Context=match.captured(3);
+                            Lyric_Now.Time=60000LL*match.captured(1).toInt()+1000LL*match.captured(2).toInt()+match.captured(3).toInt()*1LL;
+                            Lyric_Now.Context=match.captured(4);
                             if(!Lyric_Now.Context.isEmpty())Temp_Lyric.push_back(Lyric_Now);
-                            type=4;
+                            type=3;
                         }
                         else
                         {
-                            auto match=Pattern_non_0ms.match(Line);
+                            auto match=Pattern_nonms.match(Line);
                             if(match.hasMatch())
                             {
                                 Lyric_Line Lyric_Now;
-                                Lyric_Now.Time=60000LL*match.captured(1).toInt()+1000LL*match.captured(2).toInt()+match.captured(3).toInt()*100LL;
-                                Lyric_Now.Context=match.captured(4);
+                                Lyric_Now.Time=60000LL*match.captured(1).toInt()+1000LL*match.captured(2).toInt();
+                                Lyric_Now.Context=match.captured(3);
                                 if(!Lyric_Now.Context.isEmpty())Temp_Lyric.push_back(Lyric_Now);
-                                type=3;
+                                type=4;
+                            }
+                            else
+                            {
+                                auto match=Pattern_non_0ms.match(Line);
+                                if(match.hasMatch())
+                                {
+                                    Lyric_Line Lyric_Now;
+                                    Lyric_Now.Time=60000LL*match.captured(1).toInt()+1000LL*match.captured(2).toInt()+match.captured(3).toInt()*100LL;
+                                    Lyric_Now.Context=match.captured(4);
+                                    if(!Lyric_Now.Context.isEmpty())Temp_Lyric.push_back(Lyric_Now);
+                                    type=3;
+                                }
                             }
                         }
                     }
@@ -517,6 +561,7 @@ int main(int argc, char* argv[])
         }
         if(Playing==0)
         {
+            ElapsedTimer.restart();
             Debuglabel->setText("暂停");
             return;
         }
@@ -1064,11 +1109,13 @@ int main(int argc, char* argv[])
         visibleLyricLine=-1;
         LyricWord_count->setText(QString::number(visibleLyric));
         LyricLine_count->setText(QString::number(0));
-        button_in->click();
+        if(!stop)button_in->click();
    // }
     });
     LoadSetting();
-    auto* status=new QLabel("状态：",&window);
+    auto* status=new QLabel("",&window);//仅在网络报错时短暂显示，正常情况下不显示任何提示词
+    status->hide();
+    net->setStatusLabel(status);//网络层报错显示在状态栏，不会被歌词渲染定时器刷掉
     auto* layout=new QVBoxLayout(&window);
     auto* layout_size1=new QHBoxLayout;
     auto* layout_Page_main=new QVBoxLayout(Page_main);
