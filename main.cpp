@@ -375,7 +375,7 @@ int main(int argc, char* argv[])
                 {
                     auto rm=Pattern_LRC_repeat.match(Line,cursor);
                     if(!rm.hasMatch())break;
-                    if(rm.capturedStart(0)!=cursor)break;//时间戳必须紧邻连续出现
+                    if(rm.capturedStart(0)!=cursor)break;
                     qint64 mm=rm.captured(1).toLongLong();
                     qint64 ss=rm.captured(2).toLongLong();
                     QString frac=rm.captured(3);
